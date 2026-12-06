@@ -1017,6 +1017,7 @@ def _derive_pr_status(
         return None, False
 
     all_completed = all(w.status == schemas.WorkOrderStatus.COMPLETED for w in wos)
+    any_completed = any(w.status == schemas.WorkOrderStatus.COMPLETED for w in wos)
     any_in_progress = any(w.status == schemas.WorkOrderStatus.IN_PROGRESS for w in wos)
     any_escalated = any(
         w.status in (schemas.WorkOrderStatus.ESCALATED_TO_PA, schemas.WorkOrderStatus.BLOCKED)
@@ -1025,7 +1026,10 @@ def _derive_pr_status(
 
     # --- Step 3: Check VCS merge evidence ---
     charter = proj_doc.spec.charter
-    is_merged = _is_branch_merged(repo_root, charter.branch, charter.base_branch, runner)
+    is_merged = (
+        any_completed
+        and _is_branch_merged(repo_root, charter.branch, charter.base_branch, runner)
+    )
 
     # If merged but not yet GRADUATED, signal via attention_queue (not auto-promote)
     if is_merged and current != schemas.PRState.GRADUATED:
@@ -1281,15 +1285,12 @@ def _local_sync_state(
                         project_modified = True
 
                     # Check for ungraduated merged branches → attention_queue
-                    if (
-                        is_merged
-                        and proj_doc.spec.status != schemas.PRState.GRADUATED
-                    ):
-                        attn_id = f"attn_ungraduated_{pr_id_upper}"
-                        existing = db.conn.execute(
-                            "SELECT 1 FROM attention_queue WHERE item_id = ? AND status = 'OPEN'",
-                            (attn_id,),
-                        ).fetchone()
+                    attn_id = f"attn_ungraduated_{pr_id_upper}"
+                    existing = db.conn.execute(
+                        "SELECT status FROM attention_queue WHERE item_id = ?",
+                        (attn_id,),
+                    ).fetchone()
+                    if is_merged and proj_doc.spec.status != schemas.PRState.GRADUATED:
                         if existing is None:
                             db.enqueue(
                                 kind="ungraduated_merge",
@@ -1298,6 +1299,10 @@ def _local_sync_state(
                                 pr_id=pr_id_upper,
                                 item_id=attn_id,
                             )
+                        elif existing["status"] != "OPEN":
+                            db.dequeue(attn_id, status="OPEN")
+                    elif existing is not None and existing["status"] == "OPEN":
+                        db.dequeue(attn_id)
 
                     # (Stale-status detection is handled by _derive_pr_status promoting
                     # to STAGED_FOR_AUDIT; no separate attention_queue check needed.)

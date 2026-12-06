@@ -123,7 +123,7 @@ def _parse_porcelain_paths(stdout: str) -> list[str]:
         raw_entry = line[3:]
         parts = raw_entry.split(" -> ", 1) if " -> " in raw_entry else [raw_entry]
         for part in parts:
-            cleaned = part.strip().strip('"').lstrip("./")
+            cleaned = common.normalize_rel_posix(part.strip().strip('"'))
             if cleaned and cleaned not in seen:
                 seen.add(cleaned)
                 paths.append(cleaned)
@@ -140,7 +140,7 @@ def _is_ephemeral_runtime_path(rel_posix: str) -> bool:
         `True` if the path points to `.agents/plugins.json`, inside the staged PA plugin
         directory, or any `.state/` directory entry.
     """
-    norm = rel_posix.strip().removeprefix("./").lstrip("/")
+    norm = common.normalize_rel_posix(rel_posix)
     staged_prefix = common.STAGED_PLUGIN_REL.as_posix()
     if norm == ".agents/plugins.json" or norm == staged_prefix or norm.startswith(staged_prefix + "/"):
         return True

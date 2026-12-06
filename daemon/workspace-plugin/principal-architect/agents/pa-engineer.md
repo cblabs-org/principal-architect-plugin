@@ -6,11 +6,8 @@ mainAgent: false
 subagent: true
 inheritCustomizations: false
 tools:
-  - view_file
   - read_file
-  - write_to_file
   - write_file
-  - replace_file_content
   - edit_file
   - list_dir
   - grep_search

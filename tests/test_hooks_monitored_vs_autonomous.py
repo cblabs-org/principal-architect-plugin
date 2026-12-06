@@ -2566,6 +2566,22 @@ def test_agent_frontmatter_rule_and_skill_compliance() -> None:
         assert fm_data.get("excludeDefaultComponents") is False
         assert isinstance(fm_data.get("tools"), list) and len(fm_data["tools"]) >= 1
         assert "code_search" not in fm_data["tools"]
+        for legacy_tool in (
+            "view_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+        ):
+            assert legacy_tool not in fm_data["tools"], (
+                f"{fname} must not declare legacy alias {legacy_tool!r}"
+            )
+        assert len(fm_data["tools"]) == len(set(fm_data["tools"])), (
+            f"{fname} has duplicate entries in tools: {fm_data['tools']}"
+        )
+        assert "read_file" in fm_data["tools"]
+        if fname != "pa-auditor.md":
+            assert "write_file" in fm_data["tools"]
+            assert "edit_file" in fm_data["tools"]
         assert len(sections) >= 1
         parsed_agents[fname] = fm_data
 
@@ -3039,6 +3055,17 @@ def test_staged_plugin_excluded_from_hygiene_and_tree_hash(tmp_repo: Path) -> No
     )
     assert staged_rel not in collected
     assert "README.md" in collected
+
+
+def test_matches_pattern_preserves_dotfiles() -> None:
+    """Verify matches_pattern strips leading ./ without corrupting dotfiles like .gitignore."""
+    assert pre_tool_gate.matches_pattern(".gitignore", ".gitignore") is True
+    assert pre_tool_gate.matches_pattern("./.gitignore", ".gitignore") is True
+    assert pre_tool_gate.matches_pattern(".gitignore", "./.gitignore") is True
+    assert pre_tool_gate.matches_pattern("gitignore", ".gitignore") is False
+    assert pre_tool_gate.matches_pattern(".gitignore", "gitignore") is False
+    assert pre_tool_gate.matches_pattern(".agents/foo.json", ".agents/**") is True
+    assert pre_tool_gate.matches_pattern("agents/foo.json", ".agents/**") is False
 
 
 

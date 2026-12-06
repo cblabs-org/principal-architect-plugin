@@ -19,6 +19,7 @@ Exported API Summary:
 - Runner: Callable type alias for subprocess execution functions compatible with `run`.
 - run: Execute a subprocess command with string stdout/stderr capture and timeout control.
 - _strip_file_uri: Strip a leading `file://` URI scheme and unquote URL-encoded characters.
+- normalize_rel_posix: Normalize a repo-relative POSIX path without stripping leading dots from dotfiles.
 - find_repo_root: Locate the enclosing git repository root directory for a filesystem path.
 - workspace_dir: Resolve the active `principal-architect-workspace` path for a repository root.
 - daemon_home: Resolve the base directory for `pa-daemon` global state and configuration.
@@ -116,6 +117,26 @@ def _strip_file_uri(path_str: str) -> str:
         # On POSIX systems, urlparse("file:///foo/bar").path yields "/foo/bar".
         return urllib.parse.unquote(parsed.path)
     return path_str
+
+
+def normalize_rel_posix(path_str: str) -> str:
+    """Normalize a repo-relative POSIX path without stripping leading dots from dotfiles.
+
+    Strips surrounding whitespace, any repeated leading ``./`` prefixes, and
+    leading ``/`` characters while preserving leading dots on dotfiles and
+    hidden directories (e.g. ``.gitignore``, ``.agents/plugins.json``).
+
+    Args:
+        path_str: Raw repository-relative POSIX path or pattern string.
+
+    Returns:
+        Normalized path string, or ``""`` when empty or equal to ``"."``.
+    """
+    norm = path_str.strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    return "" if norm == "." else norm
 
 
 def find_repo_root(path: str | Path = ".", *, runner: Runner = run) -> Path | None:
