@@ -1467,10 +1467,21 @@ def test_pa_migrate_and_enroll_with_migrate_and_repo_memory_bridge(
     fake_runner.set_response([str(fake_rm_bin), "seed-docs"], returncode=0, stdout="seeded docs")
     fake_runner.set_response([str(fake_rm_bin), "index"], returncode=0, stdout="indexed")
 
+    # Seed a stale staged agent file containing legacy view_file alias to confirm migrate refreshes it
+    stale_agent = repo / common.STAGED_PLUGIN_REL / "agents" / "pa-engineer.md"
+    stale_agent.parent.mkdir(parents=True, exist_ok=True)
+    stale_agent.write_text("---\nname: pa-engineer\ntools:\n  - view_file\n---\n", encoding="utf-8")
+
     capsys.readouterr()
     rc = pa_cli.main(["migrate", str(repo), "--json"], runner=fake_runner)
     assert rc == 0
     mig_out = json.loads(capsys.readouterr().out)
+    assert mig_out["staged_plugin_refreshed"] is True
+    refreshed_eng = stale_agent.read_text(encoding="utf-8")
+    assert "read_file" in refreshed_eng
+    assert "view_file" not in refreshed_eng
+    assert "write_to_file" not in refreshed_eng
+    assert "replace_file_content" not in refreshed_eng
     assert mig_out["removed_legacy_skill"] is True
     assert not legacy_skill_dir.exists()
     assert not legacy_ws.exists()
@@ -1747,6 +1758,183 @@ def test_doctor_detects_and_fixes_stale_staged_workspace_plugin(
     assert rc_clean == 0
     clean_payload = json.loads(capsys.readouterr().out)
     assert clean_payload["warnings"] == []
+
+
+def test_porcelain_and_module_pattern_preserve_dotfiles() -> None:
+    """Verify porcelain parsing and boundary helpers preserve leading dots on dotfiles."""
+    import pa_cli
+    import pre_tool_gate
+    import stop_gate
+
+    porcelain = (
+        "M  .gitignore\n"
+        "?? ./.env.local\n"
+        "?? .agents/plugins.json\n"
+        "R  .env.old -> .env.new\n"
+    )
+    expected = [".gitignore", ".env.local", ".agents/plugins.json", ".env.old", ".env.new"]
+    assert pa_cli._parse_porcelain_paths(porcelain) == expected
+    assert stop_gate._parse_porcelain_paths(porcelain) == expected
+
+    parsed = pa_cli._parse_porcelain_paths("?? .agents/plugins.json\n")
+    assert parsed == [".agents/plugins.json"]
+    assert pa_cli._is_ephemeral_runtime_path(parsed[0]) is True
+    assert stop_gate._is_ephemeral_runtime_path(parsed[0]) is True
+
+    assert (
+        pa_cli._is_pattern_within_allowed_modules(
+            ".gitignore", [".gitignore"], pre_tool_gate.matches_any_pattern
+        )
+        is True
+    )
+    assert (
+        pa_cli._is_pattern_within_allowed_modules(
+            "./.gitignore", [".gitignore"], pre_tool_gate.matches_any_pattern
+        )
+        is True
+    )
+    assert (
+        pa_cli._is_pattern_within_allowed_modules(
+            ".gitignore", ["gitignore"], pre_tool_gate.matches_any_pattern
+        )
+        is False
+    )
+
+
+def test_ungraduated_merge_detection_ignores_fresh_branch_and_auto_resolves(
+    tmp_repo: Path,
+) -> None:
+    """Verify freshly branched PRs do not trigger attn_ungraduated and stale alerts auto-resolve."""
+    import schemas
+    import vcs_sync
+    from state_db import StateDB
+
+    ws_dir = common.workspace_dir(tmp_repo)
+    pr_dir = ws_dir / "pr-01-alpha"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    proj_md = pr_dir / "PROJECT.md"
+
+    # Create feat/pr-01-alpha right at main (0 commits ahead)
+    subprocess.run(["git", "branch", "feat/pr-01-alpha"], cwd=tmp_repo, check=True)
+
+    charter = schemas.PRCharterSpec(
+        pr_id="PR-01",
+        programme_id="prog-alpha",
+        slug="pr-01-alpha",
+        title="Alpha PR",
+        branch="feat/pr-01-alpha",
+        base_branch="main",
+        allowed_modules=["src/**"],
+        verification_floor=["pytest"],
+        charter_locked=True,
+    )
+    sections = [
+        schemas.Section(heading="## 1. PR Charter: Scope, Goals, & Non-Goals", body="\nScope.\n"),
+        schemas.Section(
+            heading="## 2. Architectural Requirements, Cross-PR Interfaces, & Required Skills/Tools",
+            body="\nReqs.\n",
+        ),
+        schemas.Section(heading="## 3. Implementation Plan & Work Order Breakdown", body="\nPlan.\n"),
+        schemas.Section(heading="## 4. Outcome & Session Log", body="\nLog.\n"),
+    ]
+    charter.charter_hash = schemas.compute_charter_hash(charter, sections)
+    spec = schemas.ProjectSpec(
+        charter=charter,
+        status=schemas.PRState.APPROVED,
+        work_orders=[
+            schemas.WOSummaryRow(
+                id="WO-01.1",
+                slug="wo1-task",
+                title="Task 1",
+                complexity=schemas.ComplexityTier.standard,
+                status=schemas.WorkOrderStatus.PENDING,
+                attempts=0,
+                commit_sha=None,
+            )
+        ],
+    )
+    proj_md.write_text(schemas.dump_document(spec, sections), encoding="utf-8")
+    assert schemas.verify_charter_hash(proj_md)
+
+    # Seed a stale OPEN attn_ungraduated_PR-01 item before sync_state()
+    with StateDB(ws_dir / ".state" / "state.db") as db:
+        db.enqueue(
+            kind="ungraduated_merge",
+            title="PR-01: stale false positive",
+            priority=5,
+            pr_id="PR-01",
+            item_id="attn_ungraduated_PR-01",
+        )
+
+    # 1. Fresh branch at main with PENDING WO: is_merged must be False and stale alert resolved
+    reloaded = schemas.load_project(proj_md)
+    derived, is_merged = vcs_sync._derive_pr_status(reloaded, tmp_repo)
+    assert derived is None
+    assert is_merged is False
+
+    bus = vcs_sync.LocalGitBus(tmp_repo)
+    bus.sync_state()
+    with StateDB(ws_dir / ".state" / "state.db") as db:
+        assert db.list_open(pr_id="PR-01") == []
+        row = db.conn.execute(
+            "SELECT status FROM attention_queue WHERE item_id = ?",
+            ("attn_ungraduated_PR-01",),
+        ).fetchone()
+        assert row is not None and row["status"] == "RESOLVED"
+
+    # 2. Real merged branch with a COMPLETED WO: is_merged is True and alert is enqueued
+    wo_dir = pr_dir / "wo1-task"
+    wo_dir.mkdir(parents=True, exist_ok=True)
+    wo_md = wo_dir / "WORKORDER.md"
+    wo_sections = [
+        schemas.Section(heading="## 1. Objective & Scope", body="\nDo task 1.\n"),
+        schemas.Section(heading="## 2. Allowed & Forbidden Files", body="\nREADME.md\n"),
+        schemas.Section(heading="## 3. Implementation Checklist", body="\n- item\n"),
+        schemas.Section(heading="## 4. Verification Command", body="\npytest\n"),
+        schemas.Section(heading="## Completion Report", body="\nDone.\n"),
+    ]
+    wo_spec = schemas.WorkOrderSpec(
+        wo_id="WO-01.1",
+        pr_id="PR-01",
+        title="Implement WO-01.1",
+        complexity=schemas.ComplexityTier.standard,
+        allowed_files=["README.md"],
+        verification_command="pytest",
+        status=schemas.WorkOrderStatus.COMPLETED,
+        completion=schemas.CompletionReport(
+            status=schemas.WorkOrderStatus.COMPLETED,
+            attempt_num=1,
+            receipt_id="rcpt_1234567890ab",
+            files_modified=["README.md"],
+            verification_summary="passed",
+        ),
+    )
+    wo_spec.spec_hash = schemas.compute_spec_hash(wo_spec, wo_sections)
+    wo_md.write_text(schemas.dump_document(wo_spec, wo_sections), encoding="utf-8")
+    assert schemas.verify_spec_hash(wo_md)
+
+    reloaded.spec.work_orders[0].status = schemas.WorkOrderStatus.COMPLETED
+    proj_md.write_text(schemas.dump_document(reloaded.spec, reloaded.sections), encoding="utf-8")
+
+    bus.sync_state()
+    with StateDB(ws_dir / ".state" / "state.db") as db:
+        open_items = db.list_open(pr_id="PR-01")
+        assert len(open_items) == 1
+        assert open_items[0]["item_id"] == "attn_ungraduated_PR-01"
+
+    # 3. Once graduated, sync_state auto-resolves the attention item
+    grad_doc = schemas.load_project(proj_md)
+    grad_doc.spec.status = schemas.PRState.GRADUATED
+    proj_md.write_text(schemas.dump_document(grad_doc.spec, grad_doc.sections), encoding="utf-8")
+    bus.sync_state()
+    with StateDB(ws_dir / ".state" / "state.db") as db:
+        assert db.list_open(pr_id="PR-01") == []
+        row = db.conn.execute(
+            "SELECT status FROM attention_queue WHERE item_id = ?",
+            ("attn_ungraduated_PR-01",),
+        ).fetchone()
+        assert row is not None and row["status"] == "RESOLVED"
+
 
 
 

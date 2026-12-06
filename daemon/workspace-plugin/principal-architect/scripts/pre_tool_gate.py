@@ -279,8 +279,8 @@ def matches_pattern(rel_posix: str, pattern: str) -> bool:
         `True` if `rel_posix` matches `pattern`, otherwise `False`.
     """
     # --- Step 1: Normalize leading `./` and reject empty inputs ---
-    norm_rel = rel_posix.strip().lstrip("./")
-    pat = pattern.strip().lstrip("./")
+    norm_rel = common.normalize_rel_posix(rel_posix)
+    pat = common.normalize_rel_posix(pattern)
     if not pat or not norm_rel:
         return False
 

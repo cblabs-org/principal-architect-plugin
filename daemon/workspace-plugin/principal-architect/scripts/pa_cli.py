@@ -734,9 +734,12 @@ def _cmd_migrate(args: argparse.Namespace, *, runner: common.Runner = common.run
         upgrade_legacy=bool(getattr(args, "upgrade_legacy", False)),
     )
 
-    # --- Step 3: Synchronize VCS state and optionally bridge repo-memory ---
+    # --- Step 3: Refresh staged workspace plugin, synchronize VCS state, and bridge repo-memory ---
     new_ws.mkdir(parents=True, exist_ok=True)
     (new_ws / ".state").mkdir(parents=True, exist_ok=True)
+    _stage_workspace_plugin(real_root)
+    _remove_pa_from_plugins_json(real_root)
+    _ensure_repo_git_excludes(real_root, runner=runner)
     bus = vcs_sync.get_vcs_bus(real_root, runner=runner)
     sync_summary = bus.sync_state()
 
@@ -760,6 +763,7 @@ def _cmd_migrate(args: argparse.Namespace, *, runner: common.Runner = common.run
         "removed_legacy_skill": removed_legacy_skill,
         "rewritten_markdown_files": rewritten_files,
         "legacy_files": legacy_files,
+        "staged_plugin_refreshed": True,
         "sync": sync_summary,
         "repo_memory": rm_summary,
     }
@@ -2168,7 +2172,7 @@ def _parse_porcelain_paths(stdout: str) -> list[str]:
         raw_entry = line[3:]
         parts = raw_entry.split(" -> ", 1) if " -> " in raw_entry else [raw_entry]
         for part in parts:
-            cleaned = part.strip().strip('"').lstrip("./")
+            cleaned = common.normalize_rel_posix(part.strip().strip('"'))
             if cleaned and cleaned not in seen:
                 seen.add(cleaned)
                 paths.append(cleaned)
@@ -2185,7 +2189,7 @@ def _is_ephemeral_runtime_path(rel_posix: str) -> bool:
         `True` if the path is `.agents/plugins.json`, inside the staged PA plugin
         directory, or inside a `.state` directory.
     """
-    norm = rel_posix.strip().removeprefix("./").lstrip("/")
+    norm = common.normalize_rel_posix(rel_posix)
     staged_prefix = common.STAGED_PLUGIN_REL.as_posix()
     if norm == ".agents/plugins.json" or norm == staged_prefix or norm.startswith(staged_prefix + "/"):
         return True
@@ -2896,7 +2900,7 @@ def _is_pattern_within_allowed_modules(
     Returns:
         `True` if `pattern` (or its directory base) matches at least one `allowed_modules` entry.
     """
-    norm = pattern.strip().lstrip("./")
+    norm = common.normalize_rel_posix(pattern)
     if not norm:
         return False
     stripped_glob = re.sub(r"/\*+$", "", norm).rstrip("/")
